@@ -123,6 +123,7 @@ static const MCP_FIELD_S draft_fields[] = {
     { "body",            F_TEXT, 0, 0, 262144 },
     { "idempotency_key", F_KEY,  1, 8, 128 },
     { "from",            F_LINE, 0, 1, 128 },
+    { "fcc",             F_LINE, 0, 0, 1024 },
     { NULL, 0, 0, 0, 0 }
 };
 
@@ -134,6 +135,7 @@ static const MCP_FIELD_S send_fields[] = {
     { "body",            F_TEXT, 0, 0, 262144 },
     { "idempotency_key", F_KEY,  1, 8, 128 },
     { "from",            F_LINE, 0, 1, 128 },
+    { "fcc",             F_LINE, 0, 0, 1024 },
     { NULL, 0, 0, 0, 0 }
 };
 
@@ -278,12 +280,15 @@ static MCP_TOOL_S mcp_tools[] = {
 	". _ -) makes a retry safe: the same key with the same arguments "
 	"returns the first result. Optional from names a role whose compose "
 	"action is \"Without confirmation\"; it picks the From address for "
-	"this draft only.",
+	"this draft only. Optional fcc sets the draft's Fcc: header: a full "
+	"mailbox string from mail_list_folders, \"\" to omit the header, or "
+	"omit fcc to use the selected role's FCC or the default-fcc fallback.",
 	"{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\"},"
 	"\"cc\":{\"type\":\"string\"},\"bcc\":{\"type\":\"string\"},"
 	"\"subject\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},"
 	"\"idempotency_key\":{\"type\":\"string\",\"minLength\":8,\"maxLength\":128,"
-	"\"pattern\":\"^[A-Za-z0-9._-]+$\"},\"from\":{\"type\":\"string\"}},"
+	"\"pattern\":\"^[A-Za-z0-9._-]+$\"},\"from\":{\"type\":\"string\"},"
+	"\"fcc\":{\"type\":\"string\",\"maxLength\":1024}},"
 	"\"required\":[\"idempotency_key\"],\"additionalProperties\":false}",
 	validate_draft,
 	mcp_run_create_draft,
@@ -301,12 +306,19 @@ static MCP_TOOL_S mcp_tools[] = {
 	"same arguments returns the first result and sends nothing more. "
 	"Optional from names a role whose compose action is \"Without "
 	"confirmation\"; it picks the From address and SMTP server for this "
-	"message only. No attachments.",
+	"message only. Optional fcc is a full mailbox string from "
+	"mail_list_folders where a copy of the sent message is filed; omit it "
+	"to use the selected from role's FCC or Alpine's default-fcc (nothing "
+	"is filed if neither is set), or pass \"\" to file no copy of this "
+	"message. If the send succeeds but filing fails, sent is true, "
+	"fcc_saved is false and fcc_error says why; do not retry the send. "
+	"No attachments.",
 	"{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\"},"
 	"\"cc\":{\"type\":\"string\"},\"bcc\":{\"type\":\"string\"},"
 	"\"subject\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},"
 	"\"idempotency_key\":{\"type\":\"string\",\"minLength\":8,\"maxLength\":128,"
-	"\"pattern\":\"^[A-Za-z0-9._-]+$\"},\"from\":{\"type\":\"string\"}},"
+	"\"pattern\":\"^[A-Za-z0-9._-]+$\"},\"from\":{\"type\":\"string\"},"
+	"\"fcc\":{\"type\":\"string\",\"maxLength\":1024}},"
 	"\"required\":[\"to\",\"idempotency_key\"],\"additionalProperties\":false}",
 	validate_send,
 	mcp_run_send,

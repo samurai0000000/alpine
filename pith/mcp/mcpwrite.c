@@ -52,6 +52,9 @@ typedef char mcp_copy_flags_base_have_no_cp_move[((MCP_COPY_FLAGS_BASE) & (CP_MO
 
 #define MCP_BODY_MAX	262144UL
 
+/* room for a validated 1024-byte fcc mailbox string and its NUL */
+#define MCP_FCC_LEN	1025
+
 
 static int	mcp_pending_reply(int, MCP_CALL_S *);
 static long	mcp_copy_by_append(MAILSTREAM *, unsigned long, unsigned long,
@@ -837,12 +840,27 @@ mcp_args_hash(const char *op, cJSON *args, char *hex)
 {
     static const char *names[] = { "from", "to", "cc", "bcc", "subject",
 				   "body", NULL };
-    size_t  len = strlen(op) + 1;
-    char   *buf, *p;
-    int	    i;
+    cJSON      *fcc_item;
+    const char *fcc_val;
+    size_t	len = strlen(op) + 1;
+    char       *buf, *p;
+    int		i;
+
+    /*
+     * "fcc" is hashed only when the caller sent it, so a call without
+     * it hashes exactly as before and old records still match.  An
+     * explicit "" (file nothing) and an omitted fcc (use the role or
+     * default-fcc) are different requests and hash differently.
+     */
+    fcc_item = args ? cJSON_GetObjectItemCaseSensitive(args, "fcc") : NULL;
+    fcc_val  = (fcc_item && cJSON_IsString(fcc_item)) ? fcc_item->valuestring
+						      : NULL;
 
     for(i = 0; names[i]; i++)
       len += strlen(mcp_str_arg(args, names[i])) + 1 + strlen(names[i]) + 1;
+
+    if(fcc_val != NULL)
+      len += strlen("fcc") + 1 + strlen(fcc_val) + 1;
 
     buf = (char *) fs_get(len + 1);
     p = buf;
@@ -854,6 +872,13 @@ mcp_args_hash(const char *op, cJSON *args, char *hex)
 	p += strlen(names[i]) + 1;
 	memcpy(p, mcp_str_arg(args, names[i]), strlen(mcp_str_arg(args, names[i])) + 1);
 	p += strlen(mcp_str_arg(args, names[i])) + 1;
+    }
+
+    if(fcc_val != NULL){
+	memcpy(p, "fcc", strlen("fcc") + 1);
+	p += strlen("fcc") + 1;
+	memcpy(p, fcc_val, strlen(fcc_val) + 1);
+	p += strlen(fcc_val) + 1;
     }
 
     mcp_sha256_hex(buf, (size_t) (p - buf), hex);
@@ -1027,6 +1052,136 @@ mcp_body_is_wide(cJSON *args)
 }
 
 
+/*
+ * Resolve the target FCC mailbox string into out[outlen].
+ *   - Explicit non-empty "fcc": must be a mailbox returned by
+ *     mail_list_folders; otherwise sets call to MCP_ERR_PARAMS (-32602)
+ *     and returns -1.
+ *   - Explicit empty "fcc": "" -> opt-out; out[0] = '\0', returns 0.
+ *   - Omitted "fcc": use m->role->fcc if non-empty, else
+ *     ps_global->VAR_DEFAULT_FCC if non-empty (expanding relative folder
+ *     names against default_save_context), else out[0] = '\0'.
+ * Never reads the folder the human is viewing and never touches the
+ * composer's remembered last Fcc.
+ * Returns 0 on success, -1 on error (call populated).
+ */
+static int
+mcp_resolve_fcc(cJSON *args, const MCP_MSG_S *m, char *out, size_t outlen,
+		MCP_CALL_S *call)
+{
+    cJSON      *v;
+    const char *s, *cfg = NULL;
+    CONTEXT_S  *cntxt;
+
+    if(out == NULL || outlen == 0){
+	mcp_call_error(call, MCP_ERR_INTERNAL, "no room for the fcc mailbox");
+	return(-1);
+    }
+
+    out[0] = '\0';
+    v = args ? cJSON_GetObjectItemCaseSensitive(args, "fcc") : NULL;
+    if(v != NULL){
+	s = cJSON_IsString(v) ? v->valuestring : "";
+	if(*s == '\0')
+	  return(0);			/* explicit opt-out: file nothing */
+
+	if(!mcp_mailbox_known(s)){
+	    mcp_call_error(call, MCP_ERR_PARAMS,
+			   "fcc is not a mailbox string returned by mail_list_folders");
+	    return(-1);
+	}
+
+	if(strlen(s) >= outlen){
+	    mcp_call_error(call, MCP_ERR_PARAMS, "fcc is too long");
+	    return(-1);
+	}
+
+	snprintf(out, outlen, "%s", s);
+	return(0);
+    }
+
+    /* omitted: operator-owned configuration only */
+    if(m && m->role && m->role->fcc && m->role->fcc[0])
+      cfg = m->role->fcc;
+    else if(ps_global->VAR_DEFAULT_FCC && ps_global->VAR_DEFAULT_FCC[0])
+      cfg = ps_global->VAR_DEFAULT_FCC;
+
+    if(cfg == NULL)
+      return(0);
+
+    if(*cfg == '{' || is_absolute_path((char *) cfg)){
+	snprintf(out, outlen, "%s", cfg);
+    }
+    else{
+	if((cntxt = default_save_context(ps_global->context_list)) == NULL)
+	  cntxt = ps_global->context_list;
+
+	if(cntxt)
+	  context_apply(out, cntxt, (char *) cfg, outlen);
+	else
+	  snprintf(out, outlen, "%s", cfg);
+    }
+
+    return(0);
+}
+
+
+/*
+ * Append the formatted RFC 5322 message stored in so to mailbox
+ * without prompting, creating folders, or queueing TUI status messages
+ * (none of the composer's interactive Fcc helpers, no status line).
+ * Returns 1 on success, 0 on failure (populating err[errlen]).
+ */
+static int
+mcp_append_fcc(const char *mailbox, STORE_S *so, char *err, size_t errlen)
+{
+    STRING  msg;
+    char   *raw, *flags, host[256];
+    size_t  rawlen;
+    long    ok;
+
+    if(err && errlen)
+      err[0] = '\0';
+
+    if(so == NULL){
+	snprintf(err, errlen, "no message copy was captured");
+	return(0);
+    }
+
+    (void) so_seek(so, 0L, 0);
+    raw    = (char *) so_text(so);
+    rawlen = raw ? strlen(raw) : 0;
+    if(rawlen == 0){
+	snprintf(err, errlen, "empty message copy");
+	return(0);
+    }
+
+    INIT(&msg, mail_string, (void *) raw, (unsigned long) rawlen);
+    flags = F_ON(F_MARK_FCC_SEEN, ps_global) ? "\\Seen" : NULL;
+
+    mcp_cur_reset();
+    ok = pine_mail_append_full(NULL, (char *) mailbox, flags, NULL, &msg);
+    /* a missing folder must not steer the human's next save */
+    ps_global->try_to_create = 0;
+
+    if(mcp_cur_login_needed(host, sizeof(host))){
+	snprintf(err, errlen,
+		 "host %.200s is not logged in; log in on the Alpine screen",
+		 host);
+	return(0);
+    }
+
+    if(!ok){
+	if(!mcp_cur_cclient_error(err, errlen))
+	  snprintf(err, errlen, "could not write copy to %.200s", mailbox);
+
+	return(0);
+    }
+
+    return(1);
+}
+
+
 /*----------------------------------------------------------------------
     mail_create_draft: write one message to the configured
     postponed-folder through write_postponed.  Never asks anyone and
@@ -1038,11 +1193,12 @@ mcp_run_create_draft(cJSON *args, MCP_CALL_S *call)
     const char *key = mcp_str_arg(args, "idempotency_key");
     MCP_MSG_S   m;
     METAENV    *header;
-    char       *fcc = NULL, **tobuf = NULL, hash[65], *stored = NULL;
-    char	err[512];
+    char       *fcc_hdr = NULL, **tobuf = NULL, hash[65], *stored = NULL;
+    char	err[512], target_fcc[MCP_FCC_LEN];
     cJSON      *res, *prev;
     int		rc;
     unsigned	old_utf8;
+    struct local_message_copy saved_lmc;
 
     if(!ps_global->VAR_POSTPONED_FOLDER || !ps_global->VAR_POSTPONED_FOLDER[0]){
 	mcp_call_error(call, MCP_ERR_INTERNAL, "no postponed-folder is configured");
@@ -1051,6 +1207,12 @@ mcp_run_create_draft(cJSON *args, MCP_CALL_S *call)
 
     if(mcp_msg_parse(args, &m, call, 0) < 0)
       return;
+
+    /* an unlisted fcc is refused before any record or draft is written */
+    if(mcp_resolve_fcc(args, &m, target_fcc, sizeof(target_fcc), call) < 0){
+	mcp_msg_free(&m);
+	return;
+    }
 
     mcp_args_hash("mail_create_draft", args, hash);
     rc = mcp_idem_begin("mail_create_draft", key, hash, &stored);
@@ -1081,7 +1243,48 @@ mcp_run_create_draft(cJSON *args, MCP_CALL_S *call)
 	return;
     }
 
-    header = pine_new_env(m.env, &fcc, &tobuf, NULL);
+    /* Fcc: is written to the postponed copy so a resumed draft keeps it */
+    fcc_hdr = target_fcc[0] ? target_fcc : NULL;
+    header = pine_new_env(m.env, &fcc_hdr, &tobuf, NULL);
+
+    /*
+     * A role with its own SMTP server: keep it in X-SMTP-Server, space
+     * delimited as the composer writes it (alpine/send.c), so a draft
+     * resumed and sent from the Alpine screen relays through the role's
+     * server and not the primary one.  pine_free_env frees textbuf.
+     */
+    if(m.role && m.role->smtp && m.role->smtp[0]){
+	char  **lp, *smtp_joined;
+	size_t	len = 0;
+
+	for(lp = m.role->smtp; *lp; lp++)
+	  if((*lp)[0])
+	    len += strlen(*lp) + 1;
+
+	if(len > 0){
+	    PINEFIELD *pf = &header->local[N_SMTP];
+
+	    smtp_joined = (char *) fs_get(len);
+	    smtp_joined[0] = '\0';
+	    for(lp = m.role->smtp; *lp; lp++){
+		if(!(*lp)[0])
+		  continue;
+
+		if(smtp_joined[0])
+		  strncat(smtp_joined, " ", len - strlen(smtp_joined) - 1);
+
+		strncat(smtp_joined, *lp, len - strlen(smtp_joined) - 1);
+	    }
+
+	    if(pf->textbuf)
+	      fs_give((void **) &pf->textbuf);
+
+	    pf->textbuf   = smtp_joined;
+	    pf->text      = &pf->textbuf;
+	    pf->writehdr  = 1;
+	    pf->localcopy = 1;
+	}
+    }
 
     /*
      * Text that is not plain ASCII is written as UTF-8 and labelled so.
@@ -1094,7 +1297,18 @@ mcp_run_create_draft(cJSON *args, MCP_CALL_S *call)
     if(mcp_body_is_wide(args))
       ps_global->post_utf8 = 1;
 
+    /*
+     * write_postponed uses the global lmc (local message copy) and frees
+     * its store; the composer's copy, if any, is put back untouched.
+     */
+    saved_lmc = lmc;
+    memset(&lmc, 0, sizeof(lmc));
     rc = write_postponed(header, m.body);
+    if(lmc.so)
+      so_give(&lmc.so);
+
+    lmc = saved_lmc;
+    ps_global->try_to_create = 0;
     ps_global->post_utf8 = old_utf8;
 
     pine_free_env(&header);
@@ -1114,6 +1328,9 @@ mcp_run_create_draft(cJSON *args, MCP_CALL_S *call)
     cJSON_AddBoolToObject(res, "drafted", 1);
     cJSON_AddStringToObject(res, "folder", ps_global->VAR_POSTPONED_FOLDER);
     cJSON_AddStringToObject(res, "idempotency_key", key);
+    if(target_fcc[0])
+      cJSON_AddStringToObject(res, "fcc", target_fcc);
+
     stored = cJSON_PrintUnformatted(res);
     if(stored == NULL || mcp_idem_commit("mail_create_draft", key, hash, stored) < 0){
 	/* the draft exists; the record stays pending so a retry cannot
@@ -1188,14 +1405,24 @@ mcp_send_now(cJSON *args, MCP_CALL_S *call)
     MCP_MSG_S   m;
     METAENV    *header;
     char       *fcc = NULL, **tobuf = NULL, hash[65], *stored = NULL;
-    char	err[512], host[256];
+    char	err[512], host[256], target_fcc[MCP_FCC_LEN], fcc_err[512];
     cJSON      *res, *prev;
-    int		rc, nrcpt = 0;
+    int		rc, nrcpt = 0, want_fcc, fcc_saved = 0;
     unsigned	old_utf8;
     ADDRESS    *a;
+    struct local_message_copy saved_lmc;
 
     if(mcp_msg_parse(args, &m, call, 1) < 0)
       return;
+
+    /* an unlisted fcc is refused before any record is written or mail sent */
+    if(mcp_resolve_fcc(args, &m, target_fcc, sizeof(target_fcc), call) < 0){
+	mcp_msg_free(&m);
+	return;
+    }
+
+    want_fcc = (target_fcc[0] != '\0');
+    fcc_err[0] = '\0';
 
     mcp_args_hash("mail_send", args, hash);
     rc = mcp_idem_begin("mail_send", key, hash, &stored);
@@ -1237,6 +1464,24 @@ mcp_send_now(cJSON *args, MCP_CALL_S *call)
 
     header = pine_new_env(m.env, &fcc, &tobuf, NULL);
 
+    /*
+     * The FCC copy: call_mailer tees the exact message it sends (local
+     * copy headers, Bcc kept, Fcc never written) into lmc.so.  The
+     * global lmc belongs to the composer; it is saved here and put back
+     * on every path below.  The composer's own Fcc helpers are not used:
+     * they can prompt, create folders and write to the status line.
+     */
+    saved_lmc = lmc;
+    memset(&lmc, 0, sizeof(lmc));
+    if(want_fcc && (lmc.so = so_get(FCC_SOURCE, NULL, WRITE_ACCESS)) == NULL){
+	lmc = saved_lmc;
+	pine_free_env(&header);
+	mcp_msg_free(&m);
+	mcp_idem_abort(key);
+	mcp_call_error(call, MCP_ERR_INTERNAL, "out of memory");
+	return;
+    }
+
     mcp_cur_reset();
     old_utf8 = ps_global->post_utf8;
     if(mcp_body_is_wide(args))
@@ -1255,7 +1500,12 @@ mcp_send_now(cJSON *args, MCP_CALL_S *call)
 	 * Not sent.  A login that is missing is reported as such.  A failure
 	 * after the mail may have left the building is not retried silently:
 	 * the record is removed only when call_mailer says plainly it failed.
+	 * Nothing is filed: the captured copy is thrown away.
 	 */
+	if(lmc.so)
+	  so_give(&lmc.so);
+
+	lmc = saved_lmc;
 	mcp_idem_abort(key);
 	if(mcp_cur_login_needed(host, sizeof(host))){
 	    mcp_call_error(call, MCP_ERR_NOT_AUTH,
@@ -1271,10 +1521,33 @@ mcp_send_now(cJSON *args, MCP_CALL_S *call)
 	return;
     }
 
+    /*
+     * Sent.  From here on the call succeeds and the record is committed
+     * whatever happens to the FCC copy: a retry must never send again.
+     */
+    if(want_fcc){
+	fcc_saved = mcp_append_fcc(target_fcc, lmc.so, fcc_err, sizeof(fcc_err));
+	if(!fcc_saved && fcc_err[0] == '\0')
+	  snprintf(fcc_err, sizeof(fcc_err), "could not write copy to %.200s",
+		   target_fcc);
+    }
+
+    if(lmc.so)
+      so_give(&lmc.so);
+
+    lmc = saved_lmc;
+
     res = cJSON_CreateObject();
     cJSON_AddBoolToObject(res, "sent", 1);
     cJSON_AddNumberToObject(res, "recipients", nrcpt);
     cJSON_AddStringToObject(res, "idempotency_key", key);
+    if(want_fcc)
+      cJSON_AddStringToObject(res, "fcc", target_fcc);
+
+    cJSON_AddBoolToObject(res, "fcc_saved", fcc_saved);
+    if(want_fcc && !fcc_saved)
+      cJSON_AddStringToObject(res, "fcc_error", fcc_err);
+
     stored = cJSON_PrintUnformatted(res);
     if(stored == NULL || mcp_idem_commit("mail_send", key, hash, stored) < 0){
 	/* it was sent; the record stays pending so a retry cannot send twice */
@@ -1288,7 +1561,12 @@ mcp_send_now(cJSON *args, MCP_CALL_S *call)
     }
 
     cJSON_free(stored);
-    snprintf(call->summary, sizeof(call->summary), "sent to %d", nrcpt);
+    if(!want_fcc)
+      snprintf(call->summary, sizeof(call->summary), "sent to %d", nrcpt);
+    else
+      snprintf(call->summary, sizeof(call->summary), "sent to %d, fcc %s",
+	       nrcpt, fcc_saved ? "saved" : "failed");
+
     call->result = res;
 }
 
@@ -1306,11 +1584,21 @@ mcp_run_send(cJSON *args, MCP_CALL_S *call)
     const char *key = mcp_str_arg(args, "idempotency_key");
     MCP_MSG_S   m;
     char	hash[65], *stored = NULL, off[512], who[600];
+    char	target_fcc[MCP_FCC_LEN];
     int		rc, noff = 0, ok;
     cJSON      *prev;
 
     if(mcp_msg_parse(args, &m, call, 1) < 0)
       return;
+
+    /*
+     * An unlisted fcc is refused now: before the record is looked at and
+     * before the human could be asked about an off-list recipient.
+     */
+    if(mcp_resolve_fcc(args, &m, target_fcc, sizeof(target_fcc), call) < 0){
+	mcp_msg_free(&m);
+	return;
+    }
 
     mcp_args_hash("mail_send", args, hash);
 
